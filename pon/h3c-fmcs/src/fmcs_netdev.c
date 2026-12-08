@@ -5,6 +5,7 @@
  * - fttr1 ~ fttr16: Downstream switch ports mapped to ONU-ID 0~15
  */
 
+#include <linux/moduleparam.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/skbuff.h>
@@ -22,6 +23,10 @@ struct fmcs_fttr_port_priv {
 };
 
 static rx_handler_result_t fmcs_handle_frame(struct sk_buff **pskb);
+
+static unsigned int downstream_ports = 4;
+module_param(downstream_ports, uint, 0444);
+MODULE_PARM_DESC(downstream_ports, "Number of FTTR downstream ports (1-16)");
 
 /* Explicit opt-in, bit 0 = fttr1. Carrier loss revokes the affected bit. */
 static unsigned int routed_offload_mask;
@@ -255,7 +260,7 @@ static void fmcs_lower_unlink(struct fmcs_priv *priv)
 	fmcs_offload_cleanup(priv);
 	nf_flow_table_cleanup(lower);
 	fmcs_bridge_unbind(priv, lower);
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++)
+	for (i = 0; i < downstream_ports; i++)
 		netdev_upper_dev_unlink(lower, priv->fttr_devs[i]);
 	dev_put(lower);
 }
@@ -267,19 +272,19 @@ static int fmcs_lower_link(struct fmcs_priv *priv, struct net_device *lower)
 	ASSERT_RTNL();
 	if (lower->type != ARPHRD_ETHER || lower->mtu < ETH_MIN_MTU)
 		return -EINVAL;
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++) {
+	for (i = 0; i < downstream_ports; i++) {
 		ret = netdev_upper_dev_link(lower, priv->fttr_devs[i], NULL);
 		if (ret)
 			goto rollback;
 	}
 	/* All ports are registered before the notifier's initial replay. */
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++) {
+	for (i = 0; i < downstream_ports; i++) {
 		struct net_device *port = priv->fttr_devs[i];
 
 		if (port->mtu > lower->mtu) {
 			ret = dev_set_mtu(port, lower->mtu);
 			if (ret) {
-				i = FMCS_MAX_FTTR_PORTS;
+				i = downstream_ports;
 				goto rollback;
 			}
 		}
@@ -288,7 +293,7 @@ static int fmcs_lower_link(struct fmcs_priv *priv, struct net_device *lower)
 	}
 	ret = netdev_rx_handler_register(lower, fmcs_handle_frame, priv);
 	if (ret) {
-		i = FMCS_MAX_FTTR_PORTS;
+		i = downstream_ports;
 		goto rollback;
 	}
 	dev_hold(lower);
@@ -325,13 +330,13 @@ static int fmcs_netdev_event(struct notifier_block *nb,
 			struct netdev_notifier_info_ext *info = ptr;
 
 			/* Reject, rather than leave ports with an unusable MTU. */
-			for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++)
+			for (i = 0; i < downstream_ports; i++)
 				if (priv->fttr_devs[i]->mtu > info->ext.mtu)
 					return notifier_from_errno(-EBUSY);
 		}
 		return NOTIFY_OK;
 	}
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++) {
+	for (i = 0; i < downstream_ports; i++) {
 		if (dev != priv->fttr_devs[i] ||
 		    !((routed_offload_mask | READ_ONCE(bridge_offload_mask)) & BIT(i)))
 			continue;
@@ -838,6 +843,9 @@ int fmcs_netdevs_init(struct fmcs_priv *priv)
 	u8 base_mac[ETH_ALEN];
 	u8 port_mac[ETH_ALEN];
 
+	if (!downstream_ports || downstream_ports > FMCS_MAX_FTTR_PORTS)
+		return -EINVAL;
+
 	skb_queue_head_init(&priv->ploam_tx_queue);
 	INIT_WORK(&priv->ploam_tx_work, fmcs_ploam_tx_work);
 
@@ -912,8 +920,8 @@ int fmcs_netdevs_init(struct fmcs_priv *priv)
 		goto err_unreg_fttr;
 	}
 
-	/* Create downstream DSA-style switch ports fttr1 ~ fttr16 */
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++) {
+	/* Create downstream DSA-style switch ports. */
+	for (i = 0; i < downstream_ports; i++) {
 		char ifname[IFNAMSIZ];
 		struct net_device *dev;
 		struct fmcs_fttr_port_priv *port_priv;
@@ -981,7 +989,7 @@ err_notifier:
 	rtnl_lock();
 	fmcs_lower_unlink(priv);
 	rtnl_unlock();
-	i = FMCS_MAX_FTTR_PORTS;
+	i = downstream_ports;
 err_unreg_fttr:
 	while (--i >= 0) {
 		if (priv->fttr_devs[i]) {

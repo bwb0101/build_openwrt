@@ -150,6 +150,8 @@ int airoha_xpon_put_status(struct sk_buff *reply, struct airoha_xpon *xpon)
 		goto out;
 	if (nla_put_u8(reply, XPON_LINE_OPTICAL_SIGNAL, xpon->optical_signal))
 		goto out;
+	if (xpon->gpon_base && nla_put_u8(reply, XPON_LINE_GPON_SUPPORTED, 1))
+		goto out;
 	if (nla_put_u8(reply, XPON_LINE_RX_ACTIVE, xpon->rx_active))
 		goto out;
 	if (gpon && nla_put_u8(reply, XPON_LINE_PHY_READY,

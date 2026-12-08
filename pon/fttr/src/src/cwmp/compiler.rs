@@ -39,14 +39,22 @@ pub fn compile_wlan(
         );
     }
     if let Some(value) = intent.broadcast {
+        // HL202-DU-C exposes separate controls for beacon and SSID advertisement.
+        let parameter = if contract.id == "hl202-cu" {
+            "SSIDAdvertisementEnabled"
+        } else {
+            "BeaconAdvertisementEnabled"
+        };
         add(
-            "BeaconAdvertisementEnabled",
+            parameter,
             if value { "1" } else { "0" }.into(),
             ParameterKind::Boolean,
             false,
         );
     }
-    if intent.enabled.unwrap_or(true) {
+    // A WLAN profile owns Enable. On HL202 the radio-level value is unstable
+    // across writes to per-SSID advertisement and shared by multiple profiles.
+    if intent.enabled.unwrap_or(true) && contract.id != "hl202-cu" {
         add("RadioEnabled", "1".into(), ParameterKind::Boolean, false);
     }
     let security = intent.security.or_else(|| {
@@ -66,12 +74,15 @@ pub fn compile_wlan(
                     ParameterKind::String,
                     false,
                 );
-                add(
-                    "BasicAuthenticationMode",
-                    "None".into(),
-                    ParameterKind::String,
-                    false,
-                );
+                // HL202 selects open authentication through BeaconType and rejects this value.
+                if contract.id != "hl202-cu" {
+                    add(
+                        "BasicAuthenticationMode",
+                        "None".into(),
+                        ParameterKind::String,
+                        false,
+                    );
+                }
             }
             WifiSecurity::Wpa2Psk => {
                 let key = intent.key.as_deref().ok_or("WPA2 key required")?;

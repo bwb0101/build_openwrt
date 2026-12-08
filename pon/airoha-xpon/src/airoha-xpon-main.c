@@ -105,7 +105,8 @@ static int airoha_xpon_prepare_frontend_locked(struct airoha_xpon *xpon)
 	int ret;
 
 	mode = airoha_xpon_mode_info(xpon->active_mode);
-	if (!mode || (!mode->mac_supported && !xpon->gpon_base))
+	if (!mode || (!mode->mac_supported &&
+	              (mode->mode != AIROHA_XPON_MODE_GPON || !xpon->gpon_base)))
 		return -EOPNOTSUPP;
 
 	ret = airoha_pon_frontend_set_tx_enable(xpon->frontend, false);
@@ -125,8 +126,10 @@ static int airoha_xpon_prepare_frontend_locked(struct airoha_xpon *xpon)
 		return 0;
 	}
 
-	if (xpon->active_mode == AIROHA_XPON_MODE_GPON)
+	if (xpon->active_mode == AIROHA_XPON_MODE_GPON) {
+		xpon->lifecycle = AIROHA_XPON_WAIT_OPTICAL_SIGNAL;
 		return 0;
+	}
 	return airoha_xpon_xgpon_prepare(xpon);
 }
 
@@ -173,6 +176,11 @@ static void airoha_xpon_start_work(struct work_struct *work)
 		xpon->lifecycle = AIROHA_XPON_ERROR;
 		dev_err(xpon->dev, "PON RX startup failed: %d\n", ret);
 	} else if (!xpon->stopping) {
+		/* GPON link work starts the MAC after the frontend reports light. */
+		if (xpon->active_mode == AIROHA_XPON_MODE_GPON) {
+			start_monitor = true;
+			goto out_unlock;
+		}
 		/*
 		 * PMA and digital PHY initialization precede LOS/RX_RDY polling.
 		 */
@@ -209,7 +217,8 @@ static int airoha_xpon_controller_start(void *priv)
 		goto out_unlock;
 	}
 	mode = airoha_xpon_mode_info(xpon->configured_mode);
-	if (!mode || (!mode->mac_supported && !xpon->gpon_base) ||
+	if (!mode || (!mode->mac_supported &&
+	              (mode->mode != AIROHA_XPON_MODE_GPON || !xpon->gpon_base)) ||
 	    !airoha_pon_frontend_supports(xpon->frontend,
 	                                  mode->frontend_mode)) {
 		ret = -EOPNOTSUPP;
@@ -257,7 +266,8 @@ static void airoha_xpon_controller_stop(void *priv)
 	} else if (gpon) {
 		WRITE_ONCE(xpon->tx_armed, false);
 		airoha_pon_frontend_set_tx_enable(xpon->frontend, false);
-		airoha_xpon_gpon_mask_irqs(xpon);
+		if (READ_ONCE(xpon->mac_initialized))
+			airoha_xpon_gpon_mask_irqs(xpon);
 	} else {
 		airoha_xpon_disarm_upstream(xpon, "netdev-stop-early");
 		airoha_xpon_xgpon_mask_irqs(xpon);
@@ -270,12 +280,14 @@ static void airoha_xpon_controller_stop(void *priv)
 	cancel_delayed_work_sync(&xpon->link_work);
 
 	/* Mask IRQs again after workers that may have changed enable bits. */
-	if (epon)
+	if (epon) {
 		airoha_xpon_epon_mask_irqs(xpon);
-	else if (gpon)
-		airoha_xpon_gpon_mask_irqs(xpon);
-	else
+	} else if (gpon) {
+		if (READ_ONCE(xpon->mac_initialized))
+			airoha_xpon_gpon_mask_irqs(xpon);
+	} else {
 		airoha_xpon_xgpon_mask_irqs(xpon);
+	}
 	synchronize_irq(xpon->mac_irq);
 	synchronize_irq(xpon->phy_irq);
 
@@ -474,7 +486,8 @@ static void airoha_xpon_link_work(struct work_struct *work)
 	} else if (airoha_xpon_mode_is_epon(xpon->active_mode)) {
 		xpon->optical_signal = !airoha_xpon_epon_los(xpon);
 	} else if (xpon->active_mode == AIROHA_XPON_MODE_GPON) {
-		xpon->optical_signal = !airoha_xpon_gpon_los(xpon);
+		xpon->optical_signal = xpon->rx_active &&
+				      !airoha_xpon_gpon_los(xpon);
 	} else {
 		xpon->optical_signal = !airoha_xpon_xgpon_los(xpon);
 	}
@@ -673,10 +686,6 @@ static int airoha_xpon_probe(struct platform_device *pdev)
 			dev, PTR_ERR(xpon->pon_phy_base),
 			"failed to map digital PON PHY registers\n");
 
-	ret = airoha_xpon_gpon_init(pdev, xpon);
-	if (ret)
-		return ret;
-
 	xpon->scu = syscon_regmap_lookup_by_phandle(dev->of_node, "airoha,scu");
 	if (IS_ERR(xpon->scu))
 		return dev_err_probe(dev, PTR_ERR(xpon->scu),
@@ -699,6 +708,12 @@ static int airoha_xpon_probe(struct platform_device *pdev)
 	                               xpon->frontend);
 	if (ret)
 		return ret;
+
+	ret = airoha_xpon_gpon_init(pdev, xpon);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to initialize GPON MAC\n");
+	if (xpon->configured_mode == AIROHA_XPON_MODE_GPON && !xpon->gpon_base)
+		return -EOPNOTSUPP;
 
 	ret = airoha_xpon_get_data_path(dev, xpon);
 	if (ret)

@@ -386,7 +386,9 @@ int airoha_xpon_gpon_init(struct platform_device *pdev, struct airoha_xpon *xpon
 {
 	static const u8 serial[8], password[10];
 
-	if (!of_machine_is_compatible("h3c,hm2004-du"))
+	if (!of_machine_is_compatible("gemtek,xg2010g-chainloader") ||
+	    !airoha_pon_frontend_supports(xpon->frontend,
+					  AIROHA_PON_FRONTEND_MODE_GPON))
 		return 0;
 
 	xpon->gpon_base = devm_platform_ioremap_resource_byname(pdev, "gpon");
