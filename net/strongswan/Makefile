@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=strongswan
 PKG_VERSION:=6.0.7
-PKG_RELEASE:=8
+PKG_RELEASE:=9
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.bz2
 PKG_SOURCE_URL:=https://download.strongswan.org/ https://download2.strongswan.org/
@@ -131,11 +131,16 @@ endef
 define Package/strongswan
 $(call Package/strongswan/Default)
   MENU:=1
-  DEPENDS:= +libpthread +ip \
-	+kmod-ipsec +kmod-ipsec4 +IPV6:kmod-ipsec6
+  DEPENDS:= +libpthread +!TARGET_airoha_an7581:ip +TARGET_airoha_an7581:ip-full \
+	+kmod-ipsec +kmod-ipsec4 +IPV6:kmod-ipsec6 \
+	+TARGET_airoha_an7581&&IPV6:xfrm \
+	+TARGET_airoha_an7581&&LINUX_5_4:kmod-esp-hw-offload-airoha \
+	+TARGET_airoha_an7581&&LINUX_7_3:kmod-esp-hw-offload-airoha
 endef
 
+# Select the client at build time to avoid a runtime dependency cycle.
 define Package/strongswan/config
+  select PACKAGE_strongswan-swanctl if TARGET_airoha_an7581
   source "$(SOURCE)/Config.in"
 endef
 
@@ -387,13 +392,22 @@ endef
 define Package/strongswan-swanctl
 $(call Package/strongswan/Default)
   TITLE+= swanctl utility
-  DEPENDS:= strongswan +strongswan-mod-vici
+  DEPENDS:= strongswan +strongswan-mod-vici \
+	+TARGET_airoha_an7581:strongswan-charon \
+	$(foreach mod,aes constraints gcm hmac kdf kernel-netlink openssl pem \
+		pkcs1 pkcs8 pubkey random sha2 socket-default x509,\
+		+TARGET_airoha_an7581:strongswan-mod-$(mod))
 endef
 
 define Package/strongswan-swanctl/description
 $(call Package/strongswan/description/Default)
  This package contains the swanctl utility.
 endef
+
+# Mirror the menuconfig selection for apk without a circular dependency.
+ifeq ($(CONFIG_TARGET_airoha_an7581),y)
+  Package/strongswan-swanctl/install-if:=strongswan kmod-esp-hw-offload-airoha
+endif
 
 define Package/strongswan-gencerts
 $(call Package/strongswan/Default)
@@ -567,10 +581,9 @@ define Package/strongswan-swanctl/install
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/ipsec.config $(1)/etc/config/ipsec
 
-	# Install migration from 'ipsec@ipsec[-1]' to 'ipsec.globals'
-	$(INSTALL_DIR) $(1)/etc/uci-defaults
-	$(INSTALL_DATA) ./files/etc/uci-defaults/strongswan \
-		$(1)/etc/uci-defaults/strongswan
+	$(INSTALL_DIR) $(1)/usr/libexec/strongswan/
+	$(INSTALL_BIN) ./files/usr/libexec/strongswan/migrate-ipsec-to-swanctl \
+		$(1)/usr/libexec/strongswan/
 endef
 
 define Package/strongswan-gencerts/install

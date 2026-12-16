@@ -10,7 +10,12 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=openvpn
 
 PKG_VERSION:=2.7.4
-PKG_RELEASE:=4
+ifeq ($(CONFIG_TARGET_airoha_an7581)$(CONFIG_LINUX_5_4),yy)
+  AN7581_OVPN_PATCHES:=./patches-an7581-5.4
+  PKG_RELEASE:=7
+else
+  PKG_RELEASE:=6
+endif
 
 PKG_SOURCE_URL:=\
 	https://build.openvpn.net/downloads/releases/ \
@@ -41,6 +46,13 @@ endif
 
 include $(INCLUDE_DIR)/package.mk
 
+ifneq ($(AN7581_OVPN_PATCHES),)
+  define Build/Patch
+	$(call Build/Patch/Default)
+	$(call PatchDir,$(PKG_BUILD_DIR),$(AN7581_OVPN_PATCHES),an7581-5.4/)
+  endef
+endif
+
 define Package/openvpn/Default
   TITLE:=Open source VPN solution using $(2)
   SECTION:=net
@@ -54,7 +66,8 @@ define Package/openvpn/Default
 	   +OPENVPN_$(1)_ENABLE_LZ4:liblz4 \
 	   +OPENVPN_$(1)_ENABLE_IPROUTE2:ip \
 	   +OPENVPN_$(1)_ENABLE_DCO:libnl-genl \
-	   +OPENVPN_$(1)_ENABLE_DCO:kmod-ovpn-backports \
+	   +(OPENVPN_$(1)_ENABLE_DCO&&OVPN_IN_TREE):kmod-ovpn \
+	   +(OPENVPN_$(1)_ENABLE_DCO&&!OVPN_IN_TREE):kmod-ovpn-backports \
 	   $(3)
   EXTRA_DEPENDS:=$(if $(call OPENVPN_NSS_ENABLED,$(1)),kmod-qca-nss-ovpn-12)
   VARIANT:=$(1)
