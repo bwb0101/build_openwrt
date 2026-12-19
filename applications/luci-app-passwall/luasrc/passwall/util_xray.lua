@@ -157,7 +157,8 @@ function gen_outbound(flag, node, tag, proxy_table)
 			_flag_proxy_tag = proxy_tag,
 			tag = tag,
 			protocol = node.protocol,
-			mux = (node.protocol ~= "masque") and {
+			-- todo: remove mux
+			mux = (node.protocol ~= "masque" and api.compare_versions(xray_version, "<=", "26.11.9")) and {
 				enabled = (node.mux == "1") and true or false,
 				concurrency = (node.mux == "1" and ((node.mux_concurrency) and tonumber(node.mux_concurrency) or -1)) or nil,
 				xudpConcurrency = (node.mux == "1" and ((node.xudp_concurrency) and tonumber(node.xudp_concurrency) or 8)) or nil
@@ -210,10 +211,26 @@ function gen_outbound(flag, node, tag, proxy_table)
 									end
 									return r
 								end)() or {"/"},
-							headers = (node.tcp_guise_http_host or node.user_agent) and {
-								Host = node.tcp_guise_http_host,
-								["User-Agent"] = node.user_agent and {node.user_agent} or nil
-							} or nil
+							headers = (function()
+								local host = node.tcp_guise_http_host
+								if type(host) == "table" then
+									local hosts = {}
+									for _, value in ipairs(host) do
+										value = api.trim(value)
+										if value ~= "" then hosts[#hosts + 1] = value end
+									end
+									host = #hosts > 0 and hosts or nil
+								elseif host == "" then
+									host = nil
+								end
+								local user_agent = node.user_agent ~= "" and node.user_agent or nil
+								if not host and not user_agent then return nil end
+								-- Xray replaces its whole default header map when any header is set.
+								return {
+									Host = host or {"www.baidu.com", "www.bing.com"},
+									["User-Agent"] = user_agent and {user_agent} or nil
+								}
+							end)()
 						} or nil
 					}
 				} or nil,
@@ -263,6 +280,13 @@ function gen_outbound(flag, node, tag, proxy_table)
 								extra = parsed.extra or parsed
 							end
 						end
+						-- 下载通道不继承上行 sockopt，补齐域名解析策略和防回环标记。
+						if type(extra.downloadSettings) == "table" then
+							local sockopt = extra.downloadSettings.sockopt or {}
+							sockopt.domainStrategy = sockopt.domainStrategy or node.domain_strategy or "UseIP"
+							sockopt.mark = sockopt.mark or 255
+							extra.downloadSettings.sockopt = sockopt
+						end
 						-- 处理 User-Agent
 						if node.user_agent and node.user_agent ~= "" then
 							extra.headers = extra.headers or {}
@@ -275,6 +299,9 @@ function gen_outbound(flag, node, tag, proxy_table)
 				} or nil,
 				masqueSettings = (node.protocol == "masque") and {
 					path = (node.masque_path and node.masque_path ~= "") and node.masque_path or nil,
+					xmux = (tonumber(node.masque_xmux_connections) or 0) > 0 and {
+						maxConnections = tonumber(node.masque_xmux_connections)
+					} or nil,
 					warp = (node.masque_warp == "1") and {
 						privateKey = (node.masque_warp_private_key or ""):gsub("\\n", "\n"),
 						publicKey = (node.masque_warp_public_key or ""):gsub("\\n", "\n"),
@@ -444,7 +471,12 @@ function gen_outbound(flag, node, tag, proxy_table)
 				mtu = (node.protocol == "wireguard" and node.wireguard_mtu) and tonumber(node.wireguard_mtu) or nil,
 				reserved = (node.protocol == "wireguard" and node.wireguard_reserved) and node.wireguard_reserved or nil,
 				version = (node.protocol == "hysteria") and 2 or nil,
-				level = 0
+				level = 0,
+				multiplex = (node.mux == "1" and (node.protocol == "vless" or node.protocol == "vmess") and api.compare_versions(xray_version, ">", "26.11.9")) and {
+					-- Legacy Mux uses negative values to disable the corresponding pool; Multiplex uses 0.
+					concurrency = math.max(0, tonumber(node.mux_concurrency) or 0),
+					xudpConcurrency = math.max(0, tonumber(node.xudp_concurrency) or 8)
+				} or nil
 			}
 		}
 
@@ -479,7 +511,12 @@ function gen_outbound(flag, node, tag, proxy_table)
 			end
 		end
 
-		if api.datatypes.hostname(node.address) and node.domain_resolver and (node.domain_resolver_dns or node.domain_resolver_dns_https) then
+		local node_domains = {}
+		for _, address in ipairs({node.address, node.transport == "xhttp" and node.download_address or nil}) do
+			address = address:lower()
+			if api.datatypes.hostname(address) then table.insert(node_domains, address) end
+		end
+		if #node_domains > 0 and node.domain_resolver and (node.domain_resolver_dns or node.domain_resolver_dns_https) then
 			local dns_proto = node.domain_resolver
 			local config_address
 			local config_port
@@ -518,13 +555,15 @@ function gen_outbound(flag, node, tag, proxy_table)
 					domains = {}
 				}
 			end
-			local exists
-			local domain = "full:" .. node.address
-			for _, d in ipairs(GLOBAL.DNS_SERVER[dns_key].domains) do
-				if d == domain then exists = true; break end
+			for _, address in ipairs(node_domains) do
+				local exists
+				local domain = "full:" .. address
+				for _, d in ipairs(GLOBAL.DNS_SERVER[dns_key].domains) do
+					if d == domain then exists = true; break end
+				end
+				if not exists then table.insert(GLOBAL.DNS_SERVER[dns_key].domains, domain) end
+				GLOBAL.VPS_EXCLUDE[address] = true
 			end
-			if not exists then table.insert(GLOBAL.DNS_SERVER[dns_key].domains, domain) end
-			GLOBAL.VPS_EXCLUDE[node.address] = true
 		end
 	end
 	return result
@@ -1156,22 +1195,24 @@ function gen_config(var)
 			end
 
 			local valid_nodes = {}
+			local valid_node_tags = {}
 			for i = 1, #(blc_nodes or {}) do
 				local blc_node_id = blc_nodes[i]
 				local blc_node_tag = "blc-" .. blc_node_id
-				local is_new_blc_node = true
+				local outboundTag
 				for _, outbound in ipairs(outbounds) do
 					if string.sub(outbound.tag, 1, #blc_node_tag) == blc_node_tag then
-						is_new_blc_node = false
-						valid_nodes[#valid_nodes + 1] = outbound.tag
+						outboundTag = outbound.tag
 						break
 					end
 				end
-				if is_new_blc_node then
-					local outboundTag = gen_outbound_get_tag(flag, blc_node_id, blc_node_tag, { fragment = xray_settings.fragment == "1" or nil, noise = xray_settings.noise == "1" or nil })
-					if outboundTag then
-						valid_nodes[#valid_nodes + 1] = outboundTag
-					end
+				if not outboundTag then
+					outboundTag = gen_outbound_get_tag(flag, blc_node_id, blc_node_tag, { fragment = xray_settings.fragment == "1" or nil, noise = xray_settings.noise == "1" or nil })
+				end
+				-- 每个成员标签只保留一次，复用已有出站时也需要去重。
+				if outboundTag and not valid_node_tags[outboundTag] then
+					valid_node_tags[outboundTag] = true
+					valid_nodes[#valid_nodes + 1] = outboundTag
 				end
 				-- Check if balancing node duplicates fallback node
 				if _node.fallback_node == blc_node_id then
@@ -1213,11 +1254,10 @@ function gen_config(var)
 				strategy = {
 					type = _node.balancingStrategy,
 					settings = {
-						expected = _node.expected and tonumber(_node.expected) and tonumber(_node.expected) or 2,
-						maxRTT = "1s",
+						expected = math.max(2, tonumber(_node.expected) or 2),
+						maxRTT = math.max(1, tonumber(_node.maxRTT) or 1) .. "s",
 						tolerance = (function(t)
-							t = tonumber(t) or 0
-							if t < 1 then return nil end
+							t = math.max(1, tonumber(t) or 10)
 							if t > 100 then t = 100 end
 							return t / 100
 						end)(_node.tolerance)
