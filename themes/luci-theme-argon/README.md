@@ -41,7 +41,7 @@ It also supports automatic and manual switching between light and dark modes.
 - Sign-in loads a smaller stylesheet. Online wallpapers refresh in the background and fall back to your local media if the image fails.
 - Keyboard navigation, high-contrast controls and wireless details work better on small screens.
 
-From v3.1.0 or later, open **System → Argon Config → Theme updates**, select **Check for updates**, then **Update now**. On v3.0.0 or earlier, install v3.2.2 manually once to enable future online updates. See the [release notes](RELEASE.md).
+From v3.1.0 or later, open **System → Argon Config → Theme updates**, select **Check for updates**, then **Update now**. On v3.0.0 or earlier, install v3.2.3 manually once to enable future online updates. See the [release notes](RELEASE.md).
 
 ## 3.0 highlights
 
@@ -94,6 +94,8 @@ The first command replaces the old plugin with the empty migration package. The 
 ## Customize
 
 Open **System → Argon Config** for login layouts, colors, glass effects, wallpapers and branding. The header's appearance button switches between **Light mode**, **Dark mode** and **Follow system**; the choice also applies to the login page.
+
+**Corner radius** scales the rounding of buttons, cards and dialogs together. Select **0% (Square corners)** for sharp edges or **100% (Default)** to restore the original proportions. Preview the change on the settings page, then save to apply it to the admin and login pages.
 
 Local image and video backgrounds are supported, along with Bing, Unsplash and Wallhaven wallpapers. Unsplash requires an API access key, which is retained when you switch providers. On the first visit with an empty wallpaper cache, the page shows a local background while the router fetches the online image URL for subsequent visits. Browser icons and login logos accept PNG files, 16–1024 pixels per side, up to 1 MiB; browser icons must be square.
 
