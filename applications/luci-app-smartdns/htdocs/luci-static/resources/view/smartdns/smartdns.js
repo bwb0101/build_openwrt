@@ -27,7 +27,7 @@
 'require dom';
 
 var statusHelper = '/usr/libexec/smartdns-status';
-var subscriptionScript = '/usr/share/smartdns/subscription.sh';
+var initScript = '/etc/init.d/smartdns';
 
 // The helper prints "<state> <port> <Web UI address>", "updating" while a list
 // is downloaded and "list <section> <domains> <time> <failure>" for every list, see package/luci/files/root/usr/libexec/smartdns-status.
@@ -37,13 +37,14 @@ function getStatus() {
 	}), '').then(function (res) {
 		var lines = String(res).trim().split('\n');
 		var f = lines[0].trim().split(' ');
-		var status = { state: f[0], port: f[1], ui: f[2], lists: {}, updating: false };
+		var status = { state: f[0], port: f[1], ui: f[2], lists: {}, updating: false, updatingId: '' };
 		lines.slice(1).forEach(function (line) {
 			var d = line.split(' ');
 			if (d[0] === 'list') {
 				status.lists[d[1]] = { count: +d[2], time: +d[3], error: d[4] };
 			} else if (d[0] === 'updating') {
 				status.updating = true;
+				status.updatingId = d[1] || '';
 			}
 		});
 		return status;
@@ -91,7 +92,7 @@ var statusStyles = {
 var listErrors = {
 	download: _('Download failed'),
 	html: _('An HTML page instead of a list'),
-	empty: _('No domains in the file'),
+	empty: _('No supported domains in the file'),
 	url: _('The address is not http or https')
 };
 
@@ -141,7 +142,7 @@ function validateSpeedCheck(section_id, value) {
 		if (check_mode[i] == "ping")
 			continue;
 
-		if (check_mode[i].indexOf("tcp:") == 0) {
+		if (/^tcp(-syn)?:/.test(check_mode[i])) {
 			if (check_mode[i].split(":")[1] == "")
 				return _("TCP port is empty");
 
@@ -481,8 +482,17 @@ function addServerOptions(s, owner) {
 	// mark
 	o = s.taboption("advanced", form.Value, "set_mark", _("Marking Packets"),
 		_("Set mark on packets."))
-	o.datatype = "uinteger"
 	o.modalonly = true;
+	o.validate = function (section_id, value) {
+		if (value === "")
+			return true;
+		if (!(/^(0[xX][0-9a-fA-F]+|[0-9]+)$/).test(value))
+			return _("Mark format error, must be decimal or 0x hex.");
+		var num = Number(value);
+		if (!isFinite(num) || num < 0 || num > 0xffffffff)
+			return _("Mark value out of range (0 - 0xffffffff).");
+		return true;
+	};
 
 	// use proxy
 	o = s.taboption("advanced", form.Flag, "use_proxy", _("Use Proxy"),
@@ -524,7 +534,7 @@ function addServerOptions(s, owner) {
 var addressLine = /^\s*address\s+\/([^\/\s:#]+)\/([0-9a-fA-F.:,]+)\s*$/;
 
 function isAddressList(value) {
-	return value.split(',').every(function (ip) { return /^(\d{1,3}(\.\d{1,3}){3}|[0-9a-fA-F]*:[0-9a-fA-F:.]*)$/.test(ip) });
+	return value.split(',').every(function (ip) { return (/^(\d{1,3}(\.\d{1,3}){3}|[0-9a-fA-F]*:[0-9a-fA-F:.]*)$/).test(ip) });
 }
 
 // The "address /domain/ip" lines are rows of a table, every other line stays where it is.
@@ -689,7 +699,7 @@ function matchSummary(section_id, status, forwarding) {
 	var file, count, devices;
 
 	if (isForwarding(section_id)) {
-		count = forwarding.split('\n').filter(function (line) { return /^\s*[^#\s]/.test(line) }).length;
+		count = forwarding.split('\n').filter(function (line) { return (/^\s*[^#\s]/).test(line) }).length;
 		file = get('forwarding_domain_set_file');
 		return _('Domains: %s').format([count || (file ? null : 0), file && basename(file)].filter(function (v) { return v != null }).join(', '));
 	}
@@ -969,7 +979,7 @@ function addGroups(ms, status, forwarding) {
 
 function addSubscriptions(ms, status) {
 	var s = gridSection(ms, 'block', '__subscriptions__', 'block-subscription', _('Subscriptions'),
-		_('Domain lists, hosts files and AdGuard rules are recognised. Only rules for whole domains are used. '
+		_('Domain lists, hosts files, AdGuard rules and SmartDNS address rules are recognised. Only rules for whole domains are used. '
 			+ 'Downloaded after saving and applying.'));
 	var o;
 
@@ -1010,7 +1020,7 @@ function addSubscriptions(ms, status) {
 	o.inputtitle = _('Update now');
 	o.inputstyle = 'apply';
 	o.onclick = function () {
-		return fs.exec(subscriptionScript, ['update'])
+		return fs.exec(initScript, ['update_subscriptions'])
 			.catch(function (e) { ui.addNotification(null, E('p', e.message), 'error') });
 	};
 }
@@ -1235,8 +1245,10 @@ return view.extend({
 					});
 					document.querySelectorAll('[data-list-state]').forEach(function (node) {
 						var section_id = node.getAttribute('data-list-state');
-						dom.content(node, res.updating ? _('Updating ...')
-							: listState(res.lists[section_id], uci.get('smartdns', section_id, 'enabled') !== '0'));
+						var enabled = uci.get('smartdns', section_id, 'enabled') !== '0';
+						var is_updating = enabled && res.updating && (!res.updatingId || res.updatingId === section_id);
+						dom.content(node, is_updating ? _('Updating ...')
+							: listState(res.lists[section_id], enabled));
 					});
 				});
 			};

@@ -1113,7 +1113,7 @@ start_dns() {
 			{ [ "$TCP_PROXY_MODE" = "disable" ] || [ "$UDP_PROXY_MODE" = "disable" ]; }; then
 			[ "$(config_n_get "$acl_section" mode 1)" = "0" ] && continue
 			acl_node=$(config_n_get "$acl_section" node)
-			[ "$acl_node" = "default" ] || [ "$acl_node" = "$NODE" ] || [ "$(config_n_get "$acl_section" use_global_config 0)" = "1" ] || continue
+			[ "$acl_node" = "default" ] || [ "$(config_n_get "$acl_section" use_global_config 0)" = "1" ] || continue
 			tcp_ports=$(config_n_get "$acl_section" tcp_no_redir_ports "$TCP_NO_REDIR_PORTS")
 			udp_ports=$(config_n_get "$acl_section" udp_no_redir_ports "$UDP_NO_REDIR_PORTS")
 			need_shunt_rules "$TCP_PROXY_MODE" "$UDP_PROXY_MODE" "$tcp_ports" "$udp_ports" && use_shunt_rules=1
@@ -1434,7 +1434,10 @@ start_haproxy() {
 	fi
 	local haproxy_path=$TMP_PATH/haproxy
 	local haproxy_conf="config.cfg"
-	lua $APP_PATH/haproxy.lua -path ${haproxy_path} -conf ${haproxy_conf}
+	lua "$APP_PATH/haproxy.lua" -path "$haproxy_path" -conf "$haproxy_conf" || {
+		log_i18n 0 "HAProxy configuration generation failed."
+		return 1
+	}
 	ln_run "$(first_type haproxy)" haproxy "/dev/null" -f "${haproxy_path}/${haproxy_conf}"
 }
 
@@ -1517,12 +1520,9 @@ acl_app() {
 
 			[ -n "$node" ] && {
 				local GLOBAL_NODE=$(get_cache_var "ACL_GLOBAL_node")
-				[ -n "${GLOBAL_NODE}" ] && {
-					local GLOBAL_redir_port=$(get_cache_var "ACL_GLOBAL_redir_port")
-					[ "$node" = "${GLOBAL_NODE}" ] && node="default"
-				}
 				if [ "$node" = "default" ]; then
 					if [ -n "${GLOBAL_NODE}" ]; then
+						local GLOBAL_redir_port=$(get_cache_var "ACL_GLOBAL_redir_port")
 						set_cache_var "ACL_${sid}_node" "${GLOBAL_NODE}"
 						set_cache_var "ACL_${sid}_redir_port" "${GLOBAL_redir_port}"
 						set_cache_var "ACL_${sid}_dns_port" "${DNS_REDIRECT_PORT:-${GLOBAL_DNSMASQ_PORT}}"
@@ -1727,6 +1727,43 @@ acl_app() {
 	fi
 }
 
+wait_core_ready() {
+	local ports
+	ports=$(awk -F= '
+		/^ACL_.*_(redir|dns)_port=/ {
+			gsub(/'\''/, "", $2)
+			if ($2 ~ /^[0-9]+$/ && !seen[$2]++)
+				all = all ? all " " $2 : $2
+		}
+		END { print all }
+	' "$TMP_PATH/var" 2>/dev/null)
+	[ -n "$ports" ] || return 0
+	log_i18n 0 "Waiting for proxy core to be ready..."
+	local step=1 max_iter=10 i=0 pending
+	command -v usleep >/dev/null 2>&1 && { step=0; max_iter=50; }
+	while :; do
+		pending=$(netstat -tuln 2>/dev/null | awk -v ports="$ports" '
+			$1 ~ /^(tcp|udp)6?$/ && $4 ~ /:[0-9]+$/ {
+				sub(/^.*:/, "", $4)
+				listening[substr($1, 1, 3), $4] = 1
+			}
+			END {
+				n = split(ports, p, " ")
+				for (i = 1; i <= n; i++) {
+					if (!listening["tcp", p[i]]) printf " %s/tcp", p[i]
+					if (!listening["udp", p[i]]) printf " %s/udp", p[i]
+				}
+			}
+		') || return 1
+		[ -z "$pending" ] && return 0
+		i=$((i + 1))
+		[ "$i" -ge "$max_iter" ] && break
+		[ "$step" = "0" ] && usleep 200000 || sleep 1
+	done
+	log_i18n 0 "Proxy core failed to listen on ports: %s within 10s." "${pending# }"
+	return 1
+}
+
 start() {
 	busybox pgrep -f ${TMP_PATH}/bin > /dev/null 2>&1 && {
 		logger -t PSW-RESTART "Upgrade or overload residue is detected, and the subprocess is being called to perform complete cleaning..."
@@ -1753,6 +1790,7 @@ start() {
 	nftflag=0
 	USE_TABLES=""
 	check_run_environment
+	set_cache_var "USE_TABLES" "$USE_TABLES"
 	if [ "$ENABLED_DEFAULT_ACL" = 1 ] || [ "$ENABLED_ACLS" = 1 ]; then
 		[ "$(uci -q get dhcp.@dnsmasq[0].dns_redirect)" = "1" ] && {
 			uci -q set ${CONFIG}.@global[0].dnsmasq_dns_redirect='1'
@@ -1775,8 +1813,26 @@ start() {
 			return 1
 		}
 	}
-	[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh start
-	set_cache_var "USE_TABLES" "$USE_TABLES"
+	local ACL_APP_STARTED=0
+	if [ "$USE_TABLES" = "nftables" ] && [ "$(config_n_get @global_forwarding[0] reload_blackhole 0)" = "1" ] &&
+	   { [ "$ENABLED_DEFAULT_ACL" = "1" ] || [ "$ENABLED_ACLS" = "1" ]; }; then
+		[ "$ENABLED_ACLS" = "1" ] && {
+			[ "${TCP_PROXY_WAY}" = "tproxy" ] && is_tproxy="TPROXY" || unset is_tproxy
+			acl_app
+			ACL_APP_STARTED=1
+		}
+		wait_core_ready || {
+			log_i18n 0 "Proxy core failed to start. Stopping the service."
+			PASSWALL_RESTART=0 stop
+			return 1
+		}
+		source $APP_PATH/${USE_TABLES}.sh start || {
+			PASSWALL_RESTART=0 "$APP_PATH/app.sh" stop
+			return 1
+		}
+	else
+		[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh start
+	fi
 	if [ "$ENABLED_DEFAULT_ACL" = 1 ] || [ "$ENABLED_ACLS" = 1 ]; then
 		bridge_nf_ipt=$(sysctl -e -n net.bridge.bridge-nf-call-iptables)
 		set_cache_var "bak_bridge_nf_ipt" "$bridge_nf_ipt"
@@ -1809,7 +1865,15 @@ start() {
 stop() {
 	clean_log
 	eval_cache_var
-	[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh stop
+	if [ "${PASSWALL_RESTART:-0}" = "1" ] && [ "$USE_TABLES" = "nftables" ] &&
+	   [ "$(config_n_get @global_forwarding[0] prefer_nft 1)" = "1" ] &&
+	   [ "$(config_n_get @global_forwarding[0] reload_blackhole 0)" = "1" ] &&
+	   { [ "$ENABLED_DEFAULT_ACL" = "1" ] || [ "$ENABLED_ACLS" = "1" ]; } &&
+	   { [ "$(config_n_get @global[0] enabled 0)" = "1" ] || [ "$(config_n_get @global[0] acl_enable 0)" = "1" ]; }; then
+		source $APP_PATH/nftables.sh blackhole
+	else
+		[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh stop
+	fi
 	delete_ip2route
 	# 结束 SS 插件进程
 	# kill_all xray-plugin v2ray-plugin obfs-local shadow-tls

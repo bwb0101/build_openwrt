@@ -258,11 +258,10 @@ function get_redir_log()
 
 	local name = "global"
 	if id and id ~= "default" then
-		local global_node = api.get_cache_var("ACL_GLOBAL_node") or uci_get("@global[0]", "node") or "nil"
 		local acl_node = uci_get(id, "node") or "nil"
 		local use_global_config = uci_get(id, "use_global_config") == "1"
 		local global_enabled = uci_get("@global[0]", "enabled") == "1"
-		if (use_global_config or acl_node == global_node) and global_enabled then
+		if (use_global_config or acl_node == "default") and global_enabled then
 			path = api.TMP_PATH .. "/acl/default"
 			if uci_get("@global[0]", "log_node") ~= "1" then
 				alert("The access control node is the same as the global node. Please enable global logging.")
@@ -298,10 +297,9 @@ function get_chinadns_log()
 	local flag = http.formvalue("flag")
 	local path = api.TMP_PATH .. "/acl/" .. flag .. "/chinadns_ng.log"
 	if flag ~= "default" then
-		local global_node = api.get_cache_var("ACL_GLOBAL_node") or uci_get("@global[0]", "node") or "nil"
 		local acl_node = uci_get(flag, "node") or "nil"
 		local use_global_config = uci_get(flag, "use_global_config") == "1"
-		if (use_global_config or acl_node == global_node) and uci_get("@global[0]", "enabled") == "1" then
+		if (use_global_config or acl_node == "default") and uci_get("@global[0]", "enabled") == "1" then
 			path = api.TMP_PATH .. "/acl/default/chinadns_ng.log"
 			if uci_get("@global[0]", "log_chinadns_ng") ~= "1" then
 				http.prepare_content("text/html; charset=utf-8")
@@ -522,14 +520,17 @@ function update_config()
 end
 
 function add_node()
-	local redirect = http.formvalue("redirect")
-
 	local uid = api.gen_random_char()
-	uci:section(c_config, "nodes", uid)
-
 	local group = http.formvalue("group")
+	uci:section(c_config, "nodes", uid)
 	if group and group ~= "default" then
 		uci_set(uid, "group", group)
+	end
+
+	-- 页面添加时只创建节点并保留分组，类型由编辑页保存时写入。
+	if http.formvalue("redirect") == "1" then
+		uci_save()
+		return http.redirect(api.url("node_config", uid))
 	end
 
 	if api.is_finded("ipt2socks") then
@@ -548,13 +549,8 @@ function add_node()
 		uci_set(uid, "type", "Naiveproxy")
 	end
 
-	if redirect == "1" then
-		uci_save()
-		http.redirect(api.url("node_config", uid))
-	else
-		uci_save(true, true)
-		http_write_json({result = uid})
-	end
+	uci_save(true, true)
+	http_write_json({result = uid})
 end
 
 function set_node()
